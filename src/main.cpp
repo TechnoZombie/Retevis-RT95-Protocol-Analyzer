@@ -7,11 +7,15 @@
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_sleep.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 
 // ==================================================
 // RT95 Protocol Analyzer
 // Hardware: Heltec WiFi LoRa 32 V3 (ESP32-S3)
-// Framework: Arduino / ESP32 Core 3.x
+// Framework: Arduino / ESP32
 // ==================================================
 
 // --------------------------------------------------
@@ -25,25 +29,71 @@ static constexpr uint32_t MIN_PULSE_NS = 1000;
 static constexpr uint32_t MAX_IDLE_NS = 2000000;
 
 static constexpr size_t SYMBOL_BUFFER_SIZE = 128;
+static constexpr size_t CAPTURE_BUFFER_COUNT = 4;
 
 static constexpr uint32_t DEFAULT_CAPTURE_MS = 5000;
 
 static rmt_channel_handle_t rxChannel = nullptr;
 
-static rmt_symbol_word_t symbolBuffer[SYMBOL_BUFFER_SIZE];
+struct CaptureBuffer {
+    rmt_symbol_word_t symbols[SYMBOL_BUFFER_SIZE];
+    size_t count;
+    int64_t completedAtUs;
+    uint32_t session;
+};
+
+struct ReceiveEvent {
+    size_t count;
+    int64_t completedAtUs;
+    uint32_t session;
+};
+
+static CaptureBuffer captureBuffers[CAPTURE_BUFFER_COUNT];
+static QueueHandle_t freeBuffers = nullptr;
+static QueueHandle_t completedBuffers = nullptr;
+static QueueHandle_t receiverReady = nullptr;
+static TaskHandle_t receiverTaskHandle = nullptr;
+static portMUX_TYPE captureMux = portMUX_INITIALIZER_UNLOCKED;
 
 // --------------------------------------------------
 // Capture state
 // --------------------------------------------------
 
-static volatile bool captureComplete = false;
-static volatile size_t capturedSymbols = 0;
-static volatile bool rxArmed = false;
-
+static ReceiveEvent receiveEvent = {};
+static bool rxArmed = false;
+static bool receiverRunning = false;
+static esp_err_t receiverError = ESP_OK;
 static bool capturing = false;
-
-static uint32_t captureDeadline = 0;
+static int64_t captureDeadlineUs = 0;
+static uint32_t captureSession = 0;
 static uint32_t capturedPackets = 0;
+static uint32_t droppedPackets = 0;
+static uint32_t totalDroppedPackets = 0;
+static uint32_t fullBuffers = 0;
+static size_t capturedSymbols = 0;
+
+struct CaptureStatus {
+    bool armed;
+    bool running;
+    bool active;
+    esp_err_t error;
+    uint32_t packets;
+    uint32_t dropped;
+    uint32_t totalDropped;
+    uint32_t full;
+    size_t symbols;
+};
+
+CaptureStatus getCaptureStatus() {
+    portENTER_CRITICAL(&captureMux);
+    CaptureStatus status = {
+        rxArmed, receiverRunning, capturing, receiverError,
+        capturedPackets, droppedPackets, totalDroppedPackets,
+        fullBuffers, capturedSymbols
+    };
+    portEXIT_CRITICAL(&captureMux);
+    return status;
+}
 
 // --------------------------------------------------
 // Heltec V3 hardware pins
@@ -93,9 +143,10 @@ static uint32_t prgButtonPressStart = 0;
 void initDisplay();
 void updateDisplay();
 
-bool armReceiver();
+bool armReceiver(size_t bufferIndex);
+void receiverTask(void *parameter);
 
-void printCapture(size_t count);
+void printCapture(const CaptureBuffer &capture);
 void startCapture(uint32_t durationMs);
 
 void processCommands();
@@ -155,6 +206,7 @@ void updateDisplay() {
 
     lastDisplayUpdate = millis();
 
+    CaptureStatus status = getCaptureStatus();
     oled.clearBuffer();
 
     char line[32];
@@ -180,7 +232,7 @@ void updateDisplay() {
         line,
         sizeof(line),
         "RMT: %s",
-        rxArmed ? "ARMED" : "IDLE"
+        status.armed ? "ARMED" : "IDLE"
     );
 
     oled.drawStr(0, 32, line);
@@ -190,7 +242,7 @@ void updateDisplay() {
         line,
         sizeof(line),
         "CAP: %s",
-        capturing ? "ACTIVE" : "IDLE"
+        status.active ? "ACTIVE" : "IDLE"
     );
 
     oled.drawStr(0, 42, line);
@@ -211,8 +263,8 @@ void updateDisplay() {
             line,
             sizeof(line),
             "PKT: %lu SYM: %u",
-            static_cast<unsigned long>(capturedPackets),
-            static_cast<unsigned>(capturedSymbols)
+            static_cast<unsigned long>(status.packets),
+            static_cast<unsigned>(status.symbols)
         );
     }
 
@@ -250,74 +302,132 @@ static bool IRAM_ATTR onReceiveDone(
     const rmt_rx_done_event_data_t *eventData,
     void *userData
 ) {
-
-    capturedSymbols = eventData->num_symbols;
-
-    captureComplete = true;
+    portENTER_CRITICAL_ISR(&captureMux);
+    int64_t completedAtUs = esp_timer_get_time();
+    receiveEvent.count = eventData->num_symbols;
+    receiveEvent.completedAtUs = completedAtUs;
+    receiveEvent.session = capturing && completedAtUs < captureDeadlineUs
+        ? captureSession : 0;
     rxArmed = false;
+    portEXIT_CRITICAL_ISR(&captureMux);
 
-    return false;
+    BaseType_t taskWoken = pdFALSE;
+    vTaskNotifyGiveFromISR(receiverTaskHandle, &taskWoken);
+    return taskWoken == pdTRUE;
 }
 
 // ==================================================
 // ARM RMT RECEIVER
 // ==================================================
 
-bool armReceiver() {
-
-    if (rxArmed || rxChannel == nullptr) {
-        return false;
-    }
-
+bool armReceiver(size_t bufferIndex) {
     rmt_receive_config_t receiveConfig = {};
 
     receiveConfig.signal_range_min_ns = MIN_PULSE_NS;
     receiveConfig.signal_range_max_ns = MAX_IDLE_NS;
 
+    portENTER_CRITICAL(&captureMux);
+    rxArmed = true;
+    portEXIT_CRITICAL(&captureMux);
+
     esp_err_t result = rmt_receive(
         rxChannel,
-        symbolBuffer,
-        sizeof(symbolBuffer),
+        captureBuffers[bufferIndex].symbols,
+        sizeof(captureBuffers[bufferIndex].symbols),
         &receiveConfig
     );
 
     if (result != ESP_OK) {
-
-        Serial.printf(
-            "RMT receive error: %s\n",
-            esp_err_to_name(result)
-        );
-
-        snprintf(
-            lastError,
-            sizeof(lastError),
-            "RX FAILED"
-        );
-
-        systemStatus = "ERROR";
-
+        portENTER_CRITICAL(&captureMux);
+        rxArmed = false;
+        receiverRunning = false;
+        receiverError = result;
+        capturing = false;
+        portEXIT_CRITICAL(&captureMux);
         return false;
     }
 
-    rxArmed = true;
-
     return true;
+}
+
+void receiverTask(void *parameter) {
+    // The active buffer stays with the receiver; printed buffers return via freeBuffers.
+    size_t activeBuffer = 0;
+    receiverTaskHandle = xTaskGetCurrentTaskHandle();
+    bool ready = armReceiver(activeBuffer);
+    xQueueSend(receiverReady, &ready, portMAX_DELAY);
+    if (!ready) {
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        portENTER_CRITICAL(&captureMux);
+        ReceiveEvent event = receiveEvent;
+        portEXIT_CRITICAL(&captureMux);
+
+        if (event.session != 0 && event.count > 0) {
+            size_t nextBuffer;
+            bool queued = false;
+
+            if (xQueueReceive(freeBuffers, &nextBuffer, 0) == pdTRUE) {
+                CaptureBuffer &buffer = captureBuffers[activeBuffer];
+                buffer.count = event.count;
+                buffer.completedAtUs = event.completedAtUs;
+                buffer.session = event.session;
+
+                if (xQueueSend(completedBuffers, &activeBuffer, 0) == pdTRUE) {
+                    activeBuffer = nextBuffer;
+                    queued = true;
+                } else {
+                    xQueueSend(freeBuffers, &nextBuffer, 0);
+                }
+            }
+
+            portENTER_CRITICAL(&captureMux);
+            if (!queued) {
+                totalDroppedPackets++;
+            }
+            if (event.session == captureSession) {
+                capturedSymbols = event.count;
+                if (queued) {
+                    capturedPackets++;
+                    if (event.count >= SYMBOL_BUFFER_SIZE) {
+                        fullBuffers++;
+                    }
+                } else {
+                    droppedPackets++;
+                }
+            }
+            portEXIT_CRITICAL(&captureMux);
+        }
+
+        if (!armReceiver(activeBuffer)) {
+            vTaskDelete(nullptr);
+            return;
+        }
+    }
 }
 
 // ==================================================
 // PRINT CAPTURED DATA
 // ==================================================
 
-void printCapture(size_t count) {
+void printCapture(const CaptureBuffer &capture) {
 
     Serial.printf(
-        "\n--- Capture: %u symbols ---\n",
-        static_cast<unsigned>(count)
+        "\n--- Session %lu: %u symbols, completed at %lld us%s ---\n",
+        static_cast<unsigned long>(capture.session),
+        static_cast<unsigned>(capture.count),
+        static_cast<long long>(capture.completedAtUs),
+        capture.count >= SYMBOL_BUFFER_SIZE ? ", possibly truncated" : ""
     );
 
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < capture.count; i++) {
 
-        const auto &symbol = symbolBuffer[i];
+        const auto &symbol = capture.symbols[i];
 
         Serial.printf(
             "%03u | %s %lu us | %s %lu us\n",
@@ -342,27 +452,16 @@ void printCapture(size_t count) {
 // ==================================================
 
 void processCapture() {
-
-    if (!captureComplete) {
+    size_t bufferIndex;
+    if (completedBuffers == nullptr ||
+        xQueueReceive(completedBuffers, &bufferIndex, 0) != pdTRUE) {
         return;
     }
 
-    captureComplete = false;
-
-    size_t count = capturedSymbols;
-
-    // Count only non-empty receptions.
-    if (count > 0) {
-
-        capturedPackets++;
-
-        if (capturing) {
-            printCapture(count);
-        }
+    printCapture(captureBuffers[bufferIndex]);
+    if (xQueueSend(freeBuffers, &bufferIndex, 0) != pdTRUE) {
+        Serial.println("ERROR: Could not return capture buffer.");
     }
-
-    // Always re-arm receiver.
-    armReceiver();
 }
 
 // ==================================================
@@ -370,31 +469,39 @@ void processCapture() {
 // ==================================================
 
 void startCapture(uint32_t durationMs) {
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&captureMux);
+    bool alreadyCapturing = capturing && now < captureDeadlineUs;
+    bool running = receiverRunning;
+    if (!alreadyCapturing && running) {
+        captureSession++;
+        if (captureSession == 0) {
+            captureSession++;
+        }
+        capturing = true;
+        capturedPackets = 0;
+        droppedPackets = 0;
+        fullBuffers = 0;
+        capturedSymbols = 0;
+        captureDeadlineUs = now + static_cast<int64_t>(durationMs) * 1000;
+    }
+    uint32_t session = captureSession;
+    portEXIT_CRITICAL(&captureMux);
 
-    if (capturing) {
-
-        Serial.println(
-            "A capture session is already running."
-        );
-
+    if (alreadyCapturing) {
+        Serial.println("A capture session is already running.");
+        return;
+    }
+    if (!running) {
+        Serial.println("Cannot start capture: RMT receiver is not running.");
         return;
     }
 
-    capturing = true;
-
-    capturedPackets = 0;
-    capturedSymbols = 0;
-
-    captureDeadline = millis() + durationMs;
-
     Serial.printf(
-        "\nCapture started for %lu ms\n",
+        "\nCapture session %lu started for %lu ms\n",
+        static_cast<unsigned long>(session),
         static_cast<unsigned long>(durationMs)
     );
-
-    if (!rxArmed) {
-        armReceiver();
-    }
 }
 
 // ==================================================
@@ -407,7 +514,9 @@ void enterDeepSleep() {
     Serial.println("Preparing to enter deep sleep...");
 
     // Stop any active capture session.
+    portENTER_CRITICAL(&captureMux);
     capturing = false;
+    portEXIT_CRITICAL(&captureMux);
 
     // Ensure the PRG button is released before
     // configuring it as a wake-up source.
@@ -547,11 +656,14 @@ void processCommands() {
 
     else if (command.startsWith("CAPTURE ")) {
 
-        uint32_t duration = command.substring(8).toInt();
+        const char *value = command.c_str() + 8;
+        char *end = nullptr;
+        unsigned long duration = strtoul(value, &end, 10);
 
-        if (duration > 0 && duration <= 60000) {
+        if (*value >= '0' && *value <= '9' && *end == '\0' &&
+            duration > 0 && duration <= 60000) {
 
-            startCapture(duration);
+            startCapture(static_cast<uint32_t>(duration));
 
         } else {
 
@@ -563,27 +675,35 @@ void processCommands() {
 
     else if (command == "STOP") {
 
+        portENTER_CRITICAL(&captureMux);
         capturing = false;
+        portEXIT_CRITICAL(&captureMux);
 
         Serial.println(
-            "Capture session stopped."
+            "Capture session stopped. Queued frames may follow."
         );
     }
 
     else if (command == "STATUS") {
-
+        CaptureStatus status = getCaptureStatus();
         Serial.printf(
-            "System: %s | Capturing: %s | Receiver armed: %s | Packets: %lu | Symbols: %u\n",
+            "System: %s | Capturing: %s | Receiver running: %s | Armed: %s | Frames queued: %lu | Dropped: %lu | Full buffers: %lu | Last symbols: %u\n",
 
             systemStatus,
 
-            capturing ? "YES" : "NO",
+            status.active ? "YES" : "NO",
 
-            rxArmed ? "YES" : "NO",
+            status.running ? "YES" : "NO",
 
-            static_cast<unsigned long>(capturedPackets),
+            status.armed ? "YES" : "NO",
 
-            static_cast<unsigned>(capturedSymbols)
+            static_cast<unsigned long>(status.packets),
+
+            static_cast<unsigned long>(status.dropped),
+
+            static_cast<unsigned long>(status.full),
+
+            static_cast<unsigned>(status.symbols)
         );
     }
 
@@ -755,8 +875,57 @@ void setup() {
     // Start continuous monitoring
     // ----------------------------------------------
 
-    if (!armReceiver()) {
+    freeBuffers = xQueueCreate(CAPTURE_BUFFER_COUNT - 1, sizeof(size_t));
+    completedBuffers = xQueueCreate(CAPTURE_BUFFER_COUNT - 1, sizeof(size_t));
+    receiverReady = xQueueCreate(1, sizeof(bool));
+    if (freeBuffers == nullptr || completedBuffers == nullptr ||
+        receiverReady == nullptr) {
+        if (freeBuffers != nullptr) {
+            vQueueDelete(freeBuffers);
+            freeBuffers = nullptr;
+        }
+        if (completedBuffers != nullptr) {
+            vQueueDelete(completedBuffers);
+            completedBuffers = nullptr;
+        }
+        if (receiverReady != nullptr) {
+            vQueueDelete(receiverReady);
+            receiverReady = nullptr;
+        }
+        Serial.println("Could not allocate capture queues.");
+        snprintf(lastError, sizeof(lastError), "QUEUE FAILED");
+        systemStatus = "ERROR";
+        return;
+    }
 
+    for (size_t i = 1; i < CAPTURE_BUFFER_COUNT; i++) {
+        xQueueSend(freeBuffers, &i, 0);
+    }
+
+    portENTER_CRITICAL(&captureMux);
+    receiverRunning = true;
+    portEXIT_CRITICAL(&captureMux);
+
+    if (xTaskCreate(receiverTask, "rmt_receiver", 4096, nullptr, 2,
+                    nullptr) != pdPASS) {
+        portENTER_CRITICAL(&captureMux);
+        receiverRunning = false;
+        portEXIT_CRITICAL(&captureMux);
+        vQueueDelete(receiverReady);
+        receiverReady = nullptr;
+        vQueueDelete(freeBuffers);
+        freeBuffers = nullptr;
+        vQueueDelete(completedBuffers);
+        completedBuffers = nullptr;
+        Serial.println("Could not create receiver task.");
+        snprintf(lastError, sizeof(lastError), "TASK FAILED");
+        systemStatus = "ERROR";
+        return;
+    }
+
+    bool ready = false;
+    xQueueReceive(receiverReady, &ready, portMAX_DELAY);
+    if (!ready) {
         systemStatus = "ERROR";
         return;
     }
@@ -782,26 +951,39 @@ void loop() {
     // Process PRG button.
     processPrgButton();
 
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&captureMux);
+    bool sessionComplete = capturing && now >= captureDeadlineUs;
+    if (sessionComplete) {
+        capturing = false;
+    }
+    portEXIT_CRITICAL(&captureMux);
+    if (sessionComplete) {
+        Serial.println("Capture session complete. Queued frames may follow.");
+    }
+
+    CaptureStatus status = getCaptureStatus();
+    static bool receiverErrorReported = false;
+    if (status.error != ESP_OK && !receiverErrorReported) {
+        Serial.printf("RMT receive error: %s\n", esp_err_to_name(status.error));
+        snprintf(lastError, sizeof(lastError), "RX FAILED");
+        systemStatus = "ERROR";
+        receiverErrorReported = true;
+    }
+    static uint32_t reportedDropped = 0;
+    if (status.totalDropped != reportedDropped) {
+        Serial.printf(
+            "WARNING: %lu captured frame(s) dropped: output buffers full.\n",
+            static_cast<unsigned long>(status.totalDropped - reportedDropped)
+        );
+        reportedDropped = status.totalDropped;
+    }
+
     // Process serial commands.
     processCommands();
 
     // Process completed RMT receptions.
     processCapture();
-
-    // Check capture session timeout.
-    if (capturing) {
-
-        if (static_cast<int32_t>(
-                millis() - captureDeadline
-            ) >= 0) {
-
-            capturing = false;
-
-            Serial.println(
-                "Capture session complete."
-            );
-        }
-    }
 
     // Update OLED.
     updateDisplay();

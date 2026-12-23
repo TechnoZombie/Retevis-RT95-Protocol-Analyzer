@@ -8,9 +8,9 @@
         {
             "name": "PlatformIO",
             "includePath": [
-                "C:/Users/TechnoZombie/Desktop/RT95-Protocol-Analyzer/include",
-                "C:/Users/TechnoZombie/Desktop/RT95-Protocol-Analyzer/src",
-                "C:/Users/TechnoZombie/Desktop/RT95-Protocol-Analyzer/.pio/libdeps/heltec_wifi_lora_32_v3/U8g2/src",
+                "D:/Coding/RT95-Protocol-Analyzer/include",
+                "D:/Coding/RT95-Protocol-Analyzer/src",
+                "D:/Coding/RT95-Protocol-Analyzer/.pio/libdeps/heltec_wifi_lora_32_v3/U8g2/src",
                 "C:/Users/TechnoZombie/.platformio/packages/framework-arduinoespressif32/libraries/Wire/src",
                 "C:/Users/TechnoZombie/.platformio/packages/framework-arduinoespressif32/libraries/SPI/src",
                 "C:/Users/TechnoZombie/.platformio/packages/framework-arduinoespressif32-libs/esp32s3/include/esp_libc/platform_include",
@@ -509,9 +509,9 @@
             "browse": {
                 "limitSymbolsToIncludedHeaders": true,
                 "path": [
-                    "C:/Users/TechnoZombie/Desktop/RT95-Protocol-Analyzer/include",
-                    "C:/Users/TechnoZombie/Desktop/RT95-Protocol-Analyzer/src",
-                    "C:/Users/TechnoZombie/Desktop/RT95-Protocol-Analyzer/.pio/libdeps/heltec_wifi_lora_32_v3/U8g2/src",
+                    "D:/Coding/RT95-Protocol-Analyzer/include",
+                    "D:/Coding/RT95-Protocol-Analyzer/src",
+                    "D:/Coding/RT95-Protocol-Analyzer/.pio/libdeps/heltec_wifi_lora_32_v3/U8g2/src",
                     "C:/Users/TechnoZombie/.platformio/packages/framework-arduinoespressif32/libraries/Wire/src",
                     "C:/Users/TechnoZombie/.platformio/packages/framework-arduinoespressif32/libraries/SPI/src",
                     "C:/Users/TechnoZombie/.platformio/packages/framework-arduinoespressif32-libs/esp32s3/include/esp_libc/platform_include",
