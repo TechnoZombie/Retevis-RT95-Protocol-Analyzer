@@ -40,6 +40,16 @@ Open a serial monitor at 115200 baud and send newline-terminated commands:
 
 Holding PRG for two seconds and releasing it also enters deep sleep.
 
+## Source layout
+
+- `src/main.cpp` — Arduino entry points
+- `src/application.cpp` — application startup and main-loop orchestration
+- `src/capture.cpp` — RMT capture, FreeRTOS buffering, and session state
+- `src/display.cpp` — OLED initialization and periodic rendering
+- `src/power.cpp` — PRG button handling and deep-sleep control
+- `src/serial_commands.cpp` — serial command parsing
+- `include/config.h` — board pins and capture/display timing constants
+
 ## Capture interpretation and limitations
 
 - The RMT resolution is 1 microsecond. Pulses shorter than the configured
